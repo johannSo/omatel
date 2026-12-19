@@ -8,7 +8,7 @@ pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../Cargo.toml" | head -1
 pkgrel=1
 pkgdesc="Phone and Messages background service: rings, call log, SMS storage, notifications"
 arch=('aarch64' 'x86_64')
-url="https://github.com/derekross/omatel"
+url="https://github.com/omamobile/omatel"
 license=('GPL-3.0-or-later' 'MIT')
 options=('!debug' '!lto' '!strip')
 makedepends=('cargo' 'pkgconf' 'sqlite')

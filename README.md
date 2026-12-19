@@ -4,10 +4,10 @@ omatel is the shared telephony core of Omamobile, and the background
 service behind its **Phone** and **Messages** apps. The apps live in their
 own repositories:
 
-- [omaphone](https://github.com/derekross/omaphone): Phone. Dialpad with
+- [omaphone](https://github.com/omamobile/omaphone): Phone. Dialpad with
   smart dial, call log, favorites, contacts, and the in-call and answer
   screens.
-- [omamessages](https://github.com/derekross/omamessages): Messages. SMS
+- [omamessages](https://github.com/omamobile/omamessages): Messages. SMS
   conversations with search, drafts, delivery reports and blocking.
 
 This repository holds what both apps share. The crates are Rust, and the

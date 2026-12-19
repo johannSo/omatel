@@ -16,7 +16,7 @@ version = "0.2.4"
 edition = "2021"
 license = "GPL-3.0-or-later"
 rust-version = "1.87"
-repository = "https://github.com/derekross/omatel"
+repository = "https://github.com/omamobile/omatel"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -28,7 +28,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Parts are taken from omacam (https://github.com/derekross/omacam, the same
+Parts are taken from omacam (https://github.com/omamobile/omacam, the same
 author, GPL-3.0-or-later): the journal logging set-up, the apps' window
 screenshots for tests (now in the app repositories), and bin/cross.
 
