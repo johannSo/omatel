@@ -24,7 +24,7 @@ pub struct Settings {
     /// Open the Phone app's answer page for an incoming call.
     pub show_incoming_call_page: bool,
     /// The region for numbers written without a country code (two
-    /// letters); empty: from the locale.
+    /// letters); empty: from the system (see `number::default_region`).
     pub region: String,
     /// Replies offered when declining a call with a message.
     pub quick_replies: Vec<String>,
@@ -90,12 +90,12 @@ impl Settings {
         std::fs::rename(tmp, p)
     }
 
-    /// The region to use: the setting, else the locale's.
-    pub fn region(&self, locale_default: impl FnOnce() -> String) -> String {
+    /// The region to use: the setting, else the system's.
+    pub fn region(&self, system_default: impl FnOnce() -> String) -> String {
         if self.region.len() == 2 {
             self.region.to_ascii_uppercase()
         } else {
-            locale_default()
+            system_default()
         }
     }
 }

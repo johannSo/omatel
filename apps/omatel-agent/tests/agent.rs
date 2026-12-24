@@ -45,9 +45,14 @@ impl Rig {
     }
 
     fn write_settings(&self, text: &str) {
-        std::fs::create_dir_all(self.dir.path().join("config")).unwrap();
-        std::fs::write(self.dir.path().join("config/settings.toml"), text).unwrap();
+        write_settings(&self.dir.path().join("config/settings.toml"), text);
     }
+}
+
+/// The tests use US numbers, wherever they run.
+fn write_settings(path: &std::path::Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("region = \"US\"\n{text}")).unwrap();
 }
 
 async fn rig_with(locked: bool, inline_reply: bool) -> Rig {
@@ -70,6 +75,7 @@ async fn rig_with(locked: bool, inline_reply: bool) -> Rig {
         .await
         .unwrap();
     let launches = Arc::new(Mutex::new(Vec::new()));
+    write_settings(&dir.path().join("config/settings.toml"), "");
     let cfg = Config {
         data_dir: dir.path().join("data"),
         contacts_dir: dir.path().join("contacts"),
@@ -579,6 +585,7 @@ async fn modem_appearing_later_and_open_conversation() {
         .await
         .unwrap();
     let launches = Arc::new(Mutex::new(Vec::new()));
+    write_settings(&dir.path().join("settings.toml"), "");
     let cfg = Config {
         data_dir: dir.path().join("data"),
         contacts_dir: dir.path().join("contacts"),
