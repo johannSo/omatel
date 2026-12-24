@@ -27,6 +27,15 @@ pub struct Blocked {
     pub added_at: i64,
 }
 
+impl Blocked {
+    /// Whether this entry names `raw`. The number as it was given counts too:
+    /// `number` was read in the region of that day, which may have changed.
+    fn names(&self, raw: &str, region: &str) -> bool {
+        number::same_number(&self.number, raw, region)
+            || number::same_number(&self.raw, raw, region)
+    }
+}
+
 impl BlockList {
     pub fn open(path: &Path) -> Result<BlockList> {
         Ok(BlockList {
@@ -49,15 +58,21 @@ impl BlockList {
         Ok(())
     }
 
-    /// Unblock every entry that names this number.
+    /// Unblock every entry that reads as this number; if there is none, those
+    /// that name it as it was given.
     pub fn remove(&self, raw: &str, region: &str) -> Result<usize> {
+        let (mut hits, rest): (Vec<_>, Vec<_>) = self
+            .list()?
+            .into_iter()
+            .partition(|b| b.number == raw || number::same_number(&b.number, raw, region));
+        if hits.is_empty() {
+            hits = rest.into_iter().filter(|b| b.names(raw, region)).collect();
+        }
         let mut n = 0;
-        for b in self.list()? {
-            if b.number == raw || number::same_number(&b.number, raw, region) {
-                n += self
-                    .conn
-                    .execute("DELETE FROM blocked WHERE number = ?1", [&b.number])?;
-            }
+        for b in hits {
+            n += self
+                .conn
+                .execute("DELETE FROM blocked WHERE number = ?1", [&b.number])?;
         }
         Ok(n)
     }
@@ -80,10 +95,7 @@ impl BlockList {
         if raw.trim().is_empty() {
             return Ok(false);
         }
-        Ok(self
-            .list()?
-            .iter()
-            .any(|b| number::same_number(&b.number, raw, region)))
+        Ok(self.list()?.iter().any(|b| b.names(raw, region)))
     }
 }
 
@@ -104,6 +116,38 @@ mod tests {
         assert!(b.is_blocked("spamco", "US").unwrap());
         assert_eq!(b.remove("2025550150", "US").unwrap(), 1);
         assert!(!b.is_blocked("+12025550150", "US").unwrap());
+    }
+
+    #[test]
+    fn a_block_outlives_a_change_of_region() {
+        let b = BlockList::open_in_memory().unwrap();
+        b.add("2123456789", "US").unwrap(); // stored as +12123456789
+        assert!(b.is_blocked("2123456789", "GR").unwrap());
+        assert!(b.is_blocked("+302123456789", "GR").unwrap());
+        assert!(b.is_blocked("+12123456789", "GR").unwrap());
+        assert!(!b.is_blocked("6912345678", "GR").unwrap());
+        assert_eq!(b.remove("+302123456789", "GR").unwrap(), 1);
+        assert!(b.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unblocking_one_reading_keeps_the_other() {
+        let both = || {
+            let b = BlockList::open_in_memory().unwrap();
+            b.add("2123456789", "US").unwrap(); // stored as +12123456789
+            b.add("+302123456789", "GR").unwrap();
+            b
+        };
+        let left = |b: &BlockList| b.list().unwrap().remove(0).number;
+        for (unblock, kept) in [
+            ("+302123456789", "+12123456789"),
+            ("2123456789", "+12123456789"),
+            ("+12123456789", "+302123456789"),
+        ] {
+            let b = both();
+            assert_eq!(b.remove(unblock, "GR").unwrap(), 1, "{unblock}");
+            assert_eq!(left(&b), kept, "{unblock}");
+        }
     }
 
     #[test]

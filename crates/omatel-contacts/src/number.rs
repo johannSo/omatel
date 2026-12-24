@@ -9,21 +9,53 @@ use phonenumber::Mode;
 
 /// The region used for numbers written without a country code. From
 /// `OMATEL_REGION`, else the locale (`LC_ALL`, `LC_TELEPHONE`, `LANG`:
-/// `en_GB.UTF-8` gives GB), else US.
+/// `en_GB.UTF-8` gives GB), else the time zone's country (`Europe/Athens`
+/// gives GR), else US. A `LANG` of `en_US` doesn't count: the phones are
+/// installed with it wherever they are used.
 pub fn default_region() -> String {
     if let Ok(r) = std::env::var("OMATEL_REGION") {
         if r.len() == 2 {
             return r.to_ascii_uppercase();
         }
     }
-    for var in ["LC_ALL", "LC_TELEPHONE", "LANG"] {
-        if let Ok(v) = std::env::var(var) {
-            if let Some(r) = region_from_locale(&v) {
-                return r;
-            }
-        }
-    }
-    "US".into()
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    pick_region(
+        &var("LC_ALL"),
+        &var("LC_TELEPHONE"),
+        &var("LANG"),
+        region_from_system_zone,
+    )
+}
+
+fn pick_region(
+    lc_all: &str,
+    lc_telephone: &str,
+    lang: &str,
+    zone: impl FnOnce() -> Option<String>,
+) -> String {
+    region_from_locale(lc_all)
+        .or_else(|| region_from_locale(lc_telephone))
+        .or_else(|| region_from_locale(lang).filter(|r| r != "US"))
+        .or_else(zone)
+        .unwrap_or_else(|| "US".into())
+}
+
+/// The country of the system's time zone (the `/etc/localtime` link).
+fn region_from_system_zone() -> Option<String> {
+    let link = std::fs::read_link("/etc/localtime").ok()?;
+    let (_, zone) = link.to_str()?.split_once("zoneinfo/")?;
+    let tab = std::fs::read_to_string("/usr/share/zoneinfo/zone.tab").ok()?;
+    region_from_zone_tab(&tab, zone)
+}
+
+/// A zone's country in tzdata's `zone.tab` (country, coordinates, zone and
+/// an optional comment, separated by tabs). None for UTC and the like.
+fn region_from_zone_tab(tab: &str, zone: &str) -> Option<String> {
+    tab.lines().filter(|l| !l.starts_with('#')).find_map(|l| {
+        let mut fields = l.split('\t');
+        let country = fields.next()?;
+        (fields.nth(1)? == zone).then(|| country.to_string())
+    })
 }
 
 fn region_from_locale(locale: &str) -> Option<String> {
@@ -239,6 +271,39 @@ mod tests {
         assert_eq!(region_from_locale("de_DE@euro").as_deref(), Some("DE"));
         assert_eq!(region_from_locale("C"), None);
         assert_eq!(region_from_locale("C.UTF-8"), None);
+    }
+
+    #[test]
+    fn region_from_the_time_zone() {
+        let tab = "#country-code\tcoordinates\tTZ\tcomments\n\
+            GR\t+3758+02343\tEurope/Athens\n\
+            US\t+404251-0740023\tAmerica/New_York\tEastern (most areas)\n";
+        let region = |zone| region_from_zone_tab(tab, zone);
+        assert_eq!(region("Europe/Athens").as_deref(), Some("GR"));
+        assert_eq!(region("America/New_York").as_deref(), Some("US"));
+        assert_eq!(region("UTC"), None);
+        assert_eq!(region("Europe"), None);
+    }
+
+    #[test]
+    fn the_time_zone_only_replaces_the_installed_locale() {
+        let pick = |all, tel, lang| pick_region(all, tel, lang, || Some("GR".into()));
+        assert_eq!(pick("", "", "en_US.UTF-8"), "GR");
+        assert_eq!(pick("", "", "C.UTF-8"), "GR");
+        assert_eq!(pick("C", "", ""), "GR");
+        assert_eq!(pick("", "", "en_GB.UTF-8"), "GB");
+        assert_eq!(pick("", "en_US.UTF-8", "de_AT.UTF-8"), "US");
+        assert_eq!(pick("fr_FR.UTF-8", "en_US.UTF-8", ""), "FR");
+        assert_eq!(pick_region("", "", "en_US.UTF-8", || None), "US");
+        assert_eq!(pick_region("", "", "", || None), "US");
+    }
+
+    /// The numbers are the examples in libphonenumber's metadata for GR.
+    #[test]
+    fn national_numbers_take_the_region() {
+        assert_eq!(normalize("6912345678", "GR"), "+306912345678");
+        assert_eq!(normalize("2123456789", "GR"), "+302123456789");
+        assert_eq!(normalize("+12025550100", "GR"), "+12025550100");
     }
 
     #[test]
