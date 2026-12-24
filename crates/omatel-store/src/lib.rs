@@ -12,7 +12,7 @@
 //! deletes it from the modem. Schemas are versioned with `user_version`
 //! and migrated forward on open. Before a file is migrated, a copy of it at
 //! its old schema is kept next to it (`messages.db.schema1`, once per
-//! schema), and a schema whose changes can be undone can be taken back
+//! schema) for [`COPY_KEPT`] ([`drop_old_copies`]), and a schema whose changes can be undone can be taken back
 //! ([`MessageStore::downgrade`]) for an older agent.
 //!
 //! These files hold numbers and message text: they never go into a log.
@@ -22,6 +22,7 @@ pub mod calls;
 pub mod messages;
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use rusqlite::Connection;
 
@@ -129,6 +130,46 @@ fn keep_before_migrating(conn: &Connection, path: &Path, latest: usize) -> Resul
     Ok(())
 }
 
+/// How long a copy from before a migration is kept: it still holds the
+/// messages deleted since.
+pub const COPY_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Delete the copies [`keep_before_migrating`] made in `dir` more than
+/// [`COPY_KEPT`] ago, by their modification time. Returns how many.
+pub fn drop_old_copies(dir: &Path, now: SystemTime) -> std::io::Result<usize> {
+    // A phone can start with its clock near 1970 until the network sets
+    // it. No copy is older than this code (2026-01-01), so with such a
+    // clock nothing is deleted, and a copy with such a time counts from
+    // now.
+    let sane = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    if now < sane {
+        return Ok(0);
+    }
+    let mut dropped = 0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_copy = name.to_str().is_some_and(|n| {
+            n.rsplit_once(".db.schema")
+                .is_some_and(|(_, v)| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !is_copy || !entry.file_type()?.is_file() {
+            continue;
+        }
+        let made = entry.metadata()?.modified()?;
+        if made < sane {
+            std::fs::File::options()
+                .write(true)
+                .open(entry.path())?
+                .set_modified(now)?;
+        } else if now.duration_since(made).is_ok_and(|age| age > COPY_KEPT) {
+            std::fs::remove_file(entry.path())?;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
+}
+
 /// Take a database back to schema `to` with each newer schema's undo
 /// (`downs[i]` undoes `migrations[i]`; `None`: it can't be undone).
 fn downgrade(conn: &Connection, latest: usize, downs: &[Option<&str>], to: usize) -> Result<()> {
@@ -195,6 +236,40 @@ mod tests {
         assert_eq!(user_version(&conn).unwrap(), 2);
         conn.pragma_update(None, "user_version", 3).unwrap();
         assert!(downgrade(&conn, 2, &[None, Some("DROP TABLE b;")], 1).is_err());
+    }
+
+    #[test]
+    fn a_copy_from_before_a_migration_goes_after_30_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, made: SystemTime| {
+            let p = dir.path().join(name);
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_modified(made)
+                .unwrap();
+            p
+        };
+        let day = Duration::from_secs(24 * 3600);
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let old = file("messages.db.schema1", now - 31 * day);
+        let recent = file("calls.db.schema1", now - 29 * day);
+        let unset = file("messages.db.schema2", SystemTime::UNIX_EPOCH + day);
+        let db = file("messages.db", now - 100 * day);
+        let other = file("messages.db.schema1.mine", now - 100 * day);
+
+        // A clock that isn't set yet decides nothing.
+        let early = SystemTime::UNIX_EPOCH + 60 * day;
+        assert_eq!(drop_old_copies(dir.path(), early).unwrap(), 0);
+        assert!(old.exists());
+
+        assert_eq!(drop_old_copies(dir.path(), now).unwrap(), 1);
+        assert!(!old.exists());
+        assert!(recent.exists() && unset.exists() && db.exists() && other.exists());
+        // One made under an unset clock counts from when it is first seen.
+        assert_eq!(drop_old_copies(dir.path(), now + 29 * day).unwrap(), 1);
+        assert!(!recent.exists() && unset.exists());
+        assert_eq!(drop_old_copies(dir.path(), now + 31 * day).unwrap(), 1);
+        assert!(!unset.exists() && db.exists() && other.exists());
     }
 
     #[test]

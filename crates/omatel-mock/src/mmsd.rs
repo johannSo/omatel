@@ -47,6 +47,7 @@ struct Shared {
     sent: Vec<SentMms>,
     deleted: Vec<String>,
     fail_sends: bool,
+    hang_sends: bool,
     own_number: String,
     max_size: i32,
 }
@@ -124,6 +125,9 @@ impl Service {
         #[zbus(object_server)] server: &ObjectServer,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<OwnedObjectPath> {
+        if self.state.lock().unwrap().hang_sends {
+            std::future::pending::<()>().await;
+        }
         if recipients.is_empty() {
             return Err(fdo::Error::InvalidArgs("no recipients".into()));
         }
@@ -336,6 +340,11 @@ impl MockMmsd {
     /// Make every following send fail (or succeed again).
     pub fn set_fail_sends(&self, on: bool) {
         self.state.lock().unwrap().fail_sends = on;
+    }
+
+    /// Never answer the following sends (or answer again).
+    pub fn set_hang_sends(&self, on: bool) {
+        self.state.lock().unwrap().hang_sends = on;
     }
 
     /// The carrier's total attachment size limit (bytes).

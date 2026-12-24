@@ -36,6 +36,11 @@ impl Rig {
         MessageStore::open(&self.dir.path().join("data/messages.db")).unwrap()
     }
 
+    /// Every file under `parts/`, relative to the data directory.
+    fn part_files(&self) -> Vec<String> {
+        part_files(&self.dir.path().join("data"))
+    }
+
     fn write_settings(&self, text: &str) {
         std::fs::create_dir_all(self.dir.path().join("config")).unwrap();
         std::fs::write(self.dir.path().join("config/settings.toml"), text).unwrap();
@@ -65,6 +70,18 @@ impl Rig {
     }
 }
 
+fn part_files(data: &std::path::Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for folder in std::fs::read_dir(data.join("parts")).into_iter().flatten() {
+        for f in std::fs::read_dir(folder.unwrap().path()).unwrap() {
+            let p = f.unwrap().path();
+            files.push(p.strip_prefix(data).unwrap().to_string_lossy().into_owned());
+        }
+    }
+    files.sort();
+    files
+}
+
 /// mmsd-tng installed (its user unit in place) but not started: the
 /// phones this is for.
 async fn rig() -> Rig {
@@ -72,9 +89,13 @@ async fn rig() -> Rig {
 }
 
 async fn rig_with(installed: bool) -> Rig {
+    rig_in(tempfile::tempdir().unwrap(), installed).await
+}
+
+/// The agent started on what `dir` holds already.
+async fn rig_in(dir: tempfile::TempDir, installed: bool) -> Rig {
     let system = PrivateBus::start().unwrap();
     let session = PrivateBus::start().unwrap();
-    let dir = tempfile::tempdir().unwrap();
     let mut book = AddressBook::open(dir.path().join("contacts"), "US");
     let mut c = Contact::new("Alex Example");
     c.phones.push(Phone {
@@ -97,6 +118,7 @@ async fn rig_with(installed: bool) -> Rig {
         lock_probe: LockProbe::Fixed(false),
         dnd_path: dir.path().join("omarchy/notifications.json"),
         mms_units: vec![dir.path().join("systemd/user/mmsd-tng.service")],
+        mms_timeout: Duration::from_secs(2),
     };
     if installed {
         std::fs::create_dir_all(dir.path().join("systemd/user")).unwrap();
@@ -357,12 +379,148 @@ async fn group_send_goes_as_mms_and_follows_mmsd() {
     );
     assert_eq!(r.store().message(id2).unwrap().unwrap().transport, "mms");
     assert!(r.modem.sent().is_empty());
-    // The text file handed to mmsd-tng is not kept.
-    assert!(!r
-        .dir
-        .path()
-        .join(format!("data/parts/out-{id2}/text.txt"))
-        .exists());
+    // The text files handed to mmsd-tng are not kept: they go once
+    // SendMessage has returned. The picture stays.
+    let store = r.store();
+    let kept: Vec<String> = store.part_files().unwrap().into_iter().collect();
+    assert_eq!(kept.len(), 1);
+    eventually(|| async { r.part_files() == kept }).await;
+}
+
+/// SQLite gives a deleted newest message's id to the next one: the sweep
+/// of the first message's files must not touch the second's.
+#[tokio::test]
+async fn a_picture_sent_again_after_deleting_it_keeps_its_file() {
+    let r = rig().await;
+    let _mmsd = r.mmsd_running().await;
+    let pic = r.file("cat.png", b"PNGBYTES");
+    let mut ids = Vec::new();
+    let mut files = Vec::new();
+    for _ in 0..2 {
+        let (_, id) = r
+            .messages
+            .send_with_attachments(&[FRIEND], "", &[(&pic, "image/png")])
+            .await
+            .unwrap();
+        eventually(|| async {
+            r.store().message(id).unwrap().unwrap().state == MessageState::Sent
+        })
+        .await;
+        ids.push(id);
+        files.push(r.store().parts(id).unwrap()[0].file.clone());
+        if ids.len() == 1 {
+            r.store().delete_message(id).unwrap();
+        }
+    }
+    assert_eq!(ids[0], ids[1], "the case this is about");
+    assert_ne!(files[0], files[1]);
+    // The next sweep takes what is on this list.
+    assert_eq!(r.store().forgotten_files().unwrap(), vec![files[0].clone()]);
+    assert!(r.dir.path().join("data").join(&files[1]).exists());
+}
+
+/// Files no message names go when the agent starts: a crash between
+/// copying and storing, and an MMS deleted under omatel 0.2 after
+/// `--downgrade-store 1`, which keeps no list of files.
+#[tokio::test]
+async fn files_no_message_names_go_at_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let db = data.join("messages.db");
+    let write = |rel: &str| {
+        let p = data.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    };
+    {
+        let store = MessageStore::open(&db).unwrap();
+        let c = store.conversation_for(FRIEND, &[FRIEND]).unwrap();
+        let part = |file: &str| omatel_store::NewPart {
+            mime: "image/png".into(),
+            file: file.into(),
+            size: 1,
+        };
+        store
+            .insert_outgoing_mms(c, "kept", &[part("parts/kept/a.png")])
+            .unwrap();
+        store
+            .insert_outgoing_mms(c, "deleted", &[part("parts/deleted/a.png")])
+            .unwrap();
+    }
+    for f in [
+        "parts/kept/a.png",
+        "parts/kept/b.png",
+        "parts/deleted/a.png",
+    ] {
+        write(f);
+    }
+    write("parts/crashed/a.png");
+    MessageStore::downgrade(&db, 1).unwrap();
+    {
+        // As omatel 0.2 deletes a message.
+        let old = rusqlite::Connection::open(&db).unwrap();
+        old.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let n = old
+            .execute("DELETE FROM messages WHERE body = 'deleted'", [])
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+    assert_eq!(part_files(&data).len(), 4);
+    let r = rig_in(dir, true).await;
+    eventually(|| async { r.part_files() == vec!["parts/kept/a.png"] }).await;
+    assert!(!data.join("parts/deleted").exists());
+}
+
+/// An mmsd-tng that takes a message and never answers fails that message
+/// and doesn't hold up the next.
+#[tokio::test]
+async fn an_mmsd_that_hangs_does_not_block_later_messages() {
+    let r = rig().await;
+    let mmsd = r.mmsd_running().await;
+    mmsd.set_hang_sends(true);
+    let (conv, id) = r
+        .messages
+        .send_with_attachments(&[FRIEND, OTHER], "hangs", &[])
+        .await
+        .unwrap();
+    eventually(|| async { r.store().message(id).unwrap().unwrap().state == MessageState::Failed })
+        .await;
+    assert_eq!(
+        r.store().message(id).unwrap().unwrap().error.as_deref(),
+        Some("The MMS service didn't answer")
+    );
+    mmsd.set_hang_sends(false);
+    let id = r.messages.send_to_conversation(conv, "goes").await.unwrap();
+    eventually(|| async { r.store().message(id).unwrap().unwrap().state == MessageState::Sent })
+        .await;
+}
+
+/// A message that can't be stored stays in mmsd-tng, leaves no file, and
+/// the owner hears of it, without who wrote.
+#[tokio::test]
+async fn a_message_that_cannot_be_stored_is_announced() {
+    let r = rig().await;
+    let mmsd = r.mmsd_running().await;
+    // Nothing can be written under parts/.
+    std::fs::write(r.dir.path().join("data/parts"), b"").unwrap();
+    let path = mmsd
+        .receive(&Incoming {
+            sender: FRIEND.into(),
+            recipients: vec![ME.into()],
+            date: "2026-10-14T09:30:00+0000".into(),
+            parts: vec![text("hello"), image("<photo.jpg>", b"JPEGDATA")],
+        })
+        .await
+        .unwrap();
+    eventually(|| async {
+        r.notes
+            .open()
+            .iter()
+            .any(|n| n.summary == "A message couldn't be saved" && !n.body.contains("Alex"))
+    })
+    .await;
+    assert!(mmsd.held().contains(&path.to_string()));
+    assert!(r.store().search("hello", 5).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -504,14 +662,47 @@ async fn a_refused_mms_is_failed_and_too_big_is_explained() {
     mmsd.set_fail_sends(false);
     mmsd.set_max_size(4);
     let pic = r.file("big.jpg", b"TOO MANY BYTES");
+    let before = r.part_files();
+    let err = r
+        .messages
+        .send_with_attachments(&[STRANGER], "", &[(&pic, "image/jpeg")])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("AttachmentRefused"), "{err}");
+    assert!(err.contains("Too big for MMS"), "{err}");
+    // Refused before anything was copied or stored.
+    assert_eq!(r.part_files(), before);
+    assert_eq!(r.store().find_conversation(STRANGER).unwrap(), None);
+    assert_eq!(mmsd.sent().len(), 1);
+}
+
+/// A picture goes out without its metadata, and one that can't be cleaned
+/// doesn't go.
+#[tokio::test]
+async fn a_picture_is_sent_without_its_metadata() {
+    let r = rig().await;
+    let mmsd = r.mmsd_running().await;
+    let gif = b"GIF89a\x01\0\x01\0\0\0\0\x21\xfe\x06secret\0\x3b";
+    let clean = b"GIF89a\x01\0\x01\0\0\0\0\x3b";
+    let pic = r.file("a.gif", gif);
     let (_, id) = r
         .messages
-        .send_with_attachments(&[FRIEND], "", &[(&pic, "image/jpeg")])
+        .send_with_attachments(&[FRIEND], "", &[(&pic, "image/gif")])
         .await
         .unwrap();
-    eventually(|| async { r.store().message(id).unwrap().unwrap().state == MessageState::Failed })
-        .await;
-    let m = r.store().message(id).unwrap().unwrap();
-    assert!(m.error.unwrap().starts_with("Too big for MMS"));
-    assert_eq!(mmsd.sent().len(), 1);
+    eventually(|| async { mmsd.sent().len() == 1 }).await;
+    assert_eq!(mmsd.sent()[0].attachments[0].2, clean);
+    assert_eq!(r.store().parts(id).unwrap()[0].size, clean.len() as i64);
+    // The owner's own file is left alone.
+    assert_eq!(std::fs::read(&pic).unwrap(), gif);
+
+    let raw = r.file("photo.dng", b"II*\0raw");
+    let err = r
+        .messages
+        .send_with_attachments(&[FRIEND], "", &[(&raw, "image/x-adobe-dng")])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("AttachmentRefused"), "{err}");
 }

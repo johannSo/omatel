@@ -240,13 +240,14 @@ fn store_error(e: omatel_store::Error) -> zbus::fdo::Error {
 }
 
 /// Errors of the Messages1 members added with MMS: the standard ones
-/// (through `ZBus`) and MmsUnavailable.
+/// (through `ZBus`), MmsUnavailable and AttachmentRefused.
 #[derive(Debug, DBusError)]
 #[zbus(prefix = "org.omamobile.Messages1.Error")]
 pub enum MessagesError {
     #[zbus(error)]
     ZBus(zbus::Error),
     MmsUnavailable(String),
+    AttachmentRefused(String),
 }
 
 impl From<zbus::fdo::Error> for MessagesError {
@@ -260,6 +261,7 @@ impl From<mms::SendError> for MessagesError {
         match e {
             mms::SendError::Store(e) => store_error(e).into(),
             mms::SendError::Invalid(m) => zbus::fdo::Error::InvalidArgs(m).into(),
+            mms::SendError::Refused(m) => MessagesError::AttachmentRefused(m),
         }
     }
 }
@@ -373,6 +375,13 @@ impl Messages {
         // message that could never go.
         if (!attachments.is_empty() || members.len() > 1) && !mms::available(&self.agent) {
             return Err(MessagesError::MmsUnavailable(mms::NO_SERVICE.into()));
+        }
+        // Nor for attachments that can't go.
+        if !attachments.is_empty() {
+            let (a, t, files) = (self.agent.clone(), text.to_string(), attachments.clone());
+            self.agent
+                .on_runtime(async move { mms::check(&a, &t, &files).await })
+                .await?;
         }
         let conv = self
             .agent

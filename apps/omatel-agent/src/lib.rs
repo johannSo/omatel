@@ -24,6 +24,7 @@
 mod audio;
 mod calls;
 mod iface;
+mod metadata;
 mod mms;
 mod sms;
 mod util;
@@ -73,6 +74,8 @@ pub struct Config {
     /// Where mmsd-tng's user unit is installed, when it is: one of these
     /// existing means this phone has an MMS service (`MmsAvailable`).
     pub mms_units: Vec<PathBuf>,
+    /// How long mmsd-tng may take to answer when a message is sent.
+    pub mms_timeout: Duration,
 }
 
 impl Config {
@@ -88,6 +91,7 @@ impl Config {
                 .unwrap_or_default()
                 .join(".local/state/omarchy/notifications.json"),
             mms_units: mms::unit_paths(),
+            mms_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -123,6 +127,7 @@ pub(crate) struct Notes {
     pub by_id: HashMap<u32, Target>,
     pub by_conversation: HashMap<i64, u32>,
     pub missed: Option<u32>,
+    pub not_saved: Option<u32>,
 }
 
 /// The modem the agent is attached to.
@@ -318,7 +323,10 @@ pub async fn start(
         mms_send: tokio::sync::Mutex::new(()),
         rt: tokio::runtime::Handle::current(),
     });
+    let folders = mms::folders(&agent.cfg.data_dir);
+    // Fails when another agent runs, whose files these would be.
     iface::serve(&agent).await?;
+    mms::sweep_orphans(&agent, &folders);
     tokio::spawn(iface::notification_events(agent.clone()));
     tokio::spawn(mms::watch(agent.clone()));
     tokio::spawn(mms::sweep_files_now_and_then(agent.clone()));

@@ -42,7 +42,11 @@
 //! group (several recipients), is an MMS through mmsd-tng
 //! (`org.ofono.mms` on the session bus). The attachment files are copied
 //! into the agent's data directory before the call returns, so the caller
-//! may delete its own copies. When mmsd-tng is installed but isn't
+//! may delete its own copies, and pictures and videos go without their
+//! metadata (where they were taken). Attachments over the carrier's limit,
+//! or whose metadata can't be taken out, are refused with
+//! `...Messages1.Error.AttachmentRefused`, whose message is meant for the
+//! owner, and nothing is copied or stored. When mmsd-tng is installed but isn't
 //! running, the With Attachments calls keep the message as failed (Retry
 //! sends it later) and return `...Messages1.Error.MmsUnavailable`; the
 //! older calls report the failure only in the stored message, as for SMS.
@@ -72,6 +76,10 @@ pub const MESSAGES_PATH: &str = "/org/omamobile/Messages1";
 pub mod errors {
     /// Sending an MMS while mmsd-tng isn't running (Messages1).
     pub const MMS_UNAVAILABLE: &str = "org.omamobile.Messages1.Error.MmsUnavailable";
+    /// An attachment that can't go as an MMS: too big for the carrier, or a
+    /// picture whose location can't be taken out (Messages1). The error's
+    /// message says why, for the owner.
+    pub const ATTACHMENT_REFUSED: &str = "org.omamobile.Messages1.Error.AttachmentRefused";
     pub const EMERGENCY_UNSUPPORTED: &str = "org.omamobile.Phone1.Error.EmergencyUnsupported";
     pub const NO_MODEM: &str = "org.omamobile.Phone1.Error.NoModem";
     pub const INVALID_NUMBER: &str = "org.omamobile.Phone1.Error.InvalidNumber";

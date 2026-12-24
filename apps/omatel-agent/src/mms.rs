@@ -6,7 +6,7 @@
 //! - **Receiving.** Each message mmsd-tng reports (`GetMessages` when it
 //!   appears, then `MessageAdded`) is stored like an SMS: its text from
 //!   the text/plain parts, every other part copied out of mmsd-tng's PDU
-//!   file into `parts/<uuid>/` in the data directory. Once committed, the
+//!   file into a folder of its own under `parts/` in the data directory. Once committed, the
 //!   message is deleted from mmsd-tng, as an SMS is from the modem: a
 //!   crash in between stores nothing twice, because the store keys MMS by
 //!   mmsd-tng's object path.
@@ -14,12 +14,14 @@
 //!   and the recipients) but the phone's own numbers, which mmsd-tng
 //!   reports as `Modem Number` and ModemManager as `OwnNumbers`.
 //! - **Sending.** Text and attachments go to `SendMessage` (mmsd-tng
-//!   builds the SMIL); the stored message follows the status mmsd-tng
+//!   builds the SMIL), pictures and videos without their metadata
+//!   ([`crate::metadata`]); the stored message follows the status mmsd-tng
 //!   signals (`sent`, `sending_failed`, `delivered`) and is deleted there
 //!   once nothing more can happen to it.
 //! - **Deleting.** The apps delete messages straight in the store, which
 //!   lists their mmsd-tng paths and files by trigger; [`sweep_mms`] and
-//!   [`sweep_files`] act on those lists.
+//!   [`sweep_files`] act on those lists. Files no message names are
+//!   deleted at start ([`sweep_orphans`]).
 //!
 //! Logs carry object paths and counts, never a number or text.
 
@@ -36,7 +38,7 @@ use zbus::message::Type as MessageType;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{MatchRule, MessageStream};
 
-use crate::{iface, sms, Agent};
+use crate::{iface, metadata, sms, Agent};
 
 pub const SERVICE: &str = "org.ofono.mms";
 pub const ROOT: &str = "/org/ofono/mms";
@@ -50,6 +52,12 @@ const DELIVERY_WAIT_MS: i64 = 48 * 3600 * 1000;
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
 /// A part bigger than this is not an MMS part; it isn't copied.
 const MAX_PART: u64 = 64 << 20;
+/// The most that is copied in for one message while the carrier's limit
+/// isn't known (mmsd-tng isn't running, or sets none). Far above what
+/// carriers take; the real limit is checked again before sending.
+const MAX_UNKNOWN: u64 = 10 << 20;
+/// The longest name an attachment is stored under, without its extension.
+const MAX_NAME: usize = 80;
 
 /// Why a message failed, as the stored message (and Messages) shows it.
 pub const NOT_RUNNING: &str = "The MMS service (mmsd-tng) isn't running";
@@ -98,6 +106,50 @@ pub(crate) struct MmsState {
     pub own: HashSet<String>,
 }
 
+/// A new message's folder under `parts/`. Its name is random, so it never
+/// comes back: a message id does (SQLite gives a deleted newest message's
+/// id to the next one), and the files of a deleted message are removed
+/// later, by name. The folder goes again with everything in it unless a
+/// stored message names its files ([`Folder::keep`]).
+struct Folder {
+    path: PathBuf,
+    /// Relative to the data directory, as the store has it.
+    rel: String,
+    kept: bool,
+}
+
+impl Folder {
+    fn new(data_dir: &Path) -> Folder {
+        let rel = format!("parts/{}", uuid::Uuid::new_v4());
+        Folder {
+            path: data_dir.join(&rel),
+            rel,
+            kept: false,
+        }
+    }
+
+    fn write(&self, name: &str, mime: String, bytes: &[u8]) -> std::io::Result<NewPart> {
+        write_private(&self.path.join(name), bytes)?;
+        Ok(NewPart {
+            mime,
+            file: format!("{}/{name}", self.rel),
+            size: bytes.len() as i64,
+        })
+    }
+
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// Follow mmsd-tng: attach whenever it runs (it may start after the agent).
 pub async fn watch(agent: Arc<Agent>) {
     loop {
@@ -111,10 +163,16 @@ pub async fn watch(agent: Arc<Agent>) {
     }
 }
 
-/// Delete the files of deleted messages now and then, mmsd-tng or not.
+/// Delete the files of deleted messages now and then, mmsd-tng or not,
+/// and the store's copy from before a migration once it is old enough.
 pub async fn sweep_files_now_and_then(agent: Arc<Agent>) {
     loop {
         sweep_files(&agent);
+        match omatel_store::drop_old_copies(&agent.cfg.data_dir, std::time::SystemTime::now()) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "old copies of the store deleted"),
+            Err(e) => tracing::warn!(error = %e, "old copies of the store not deleted"),
+        }
         tokio::time::sleep(SWEEP_EVERY).await;
     }
 }
@@ -355,6 +413,9 @@ async fn handle_message(agent: &Arc<Agent>, path: &str, props: &Props, live: boo
     };
     if let Err(e) = result {
         tracing::warn!(path, error = %e, "MMS not stored; it stays in mmsd-tng");
+        if status == "received" {
+            sms::notify_not_saved(agent).await;
+        }
     }
 }
 
@@ -375,7 +436,8 @@ async fn incoming(agent: &Arc<Agent>, path: &str, props: &Props, live: bool) -> 
         .lock()
         .unwrap()
         .conversation_for_members(&members)?;
-    let (body, parts) = content(&agent.cfg.data_dir, path, &attachments(props))?;
+    let folder = Folder::new(&agent.cfg.data_dir);
+    let (body, parts) = content(&folder, &attachments(props))?;
     let sent_at = parse_date(&prop_str(props, "Date"));
     let now = crate::util::now_ms();
     let at = if live {
@@ -397,6 +459,9 @@ async fn incoming(agent: &Arc<Agent>, path: &str, props: &Props, live: bool) -> 
         },
         &parts,
     )?;
+    if stored.is_some() {
+        folder.keep();
+    }
     // On disk now (synchronous=FULL): mmsd-tng's copy can go.
     delete_held(agent, path).await;
     if let Some(id) = stored {
@@ -457,9 +522,10 @@ fn import_outgoing(
     let members = members("", &prop_strs(props, "Recipients"), &own, &region);
     let store = agent.messages.lock().unwrap();
     let conversation = store.conversation_for_members(&members)?;
-    let (body, parts) = content(&agent.cfg.data_dir, path, &attachments(props))?;
+    let folder = Folder::new(&agent.cfg.data_dir);
+    let (body, parts) = content(&folder, &attachments(props))?;
     let sent_at = parse_date(&prop_str(props, "Date"));
-    store.insert_mms(
+    let stored = store.insert_mms(
         &NewMms {
             conversation,
             direction: Direction::Out,
@@ -472,6 +538,9 @@ fn import_outgoing(
         },
         &parts,
     )?;
+    if stored.is_some() {
+        folder.keep();
+    }
     tracing::info!(path, conversation, "MMS sent elsewhere, stored");
     Ok(())
 }
@@ -625,6 +694,53 @@ pub fn sweep_files(agent: &Agent) {
     }
 }
 
+/// The folders under `parts/` now.
+pub fn folders(data_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("parts")) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Delete the files in `folders` that no message names: left by a crash
+/// between copying and storing, or by messages deleted under omatel 0.2,
+/// which keeps no list of their files. `folders` are the ones there before
+/// the agent took its bus name, so none belongs to a message being stored.
+pub fn sweep_orphans(agent: &Agent, folders: &[PathBuf]) {
+    if folders.is_empty() {
+        return;
+    }
+    let named = match agent.messages.lock().unwrap().part_files() {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, "attachments not checked");
+            return;
+        }
+    };
+    let mut deleted = 0;
+    for folder in folders {
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(&agent.cfg.data_dir).unwrap_or(&path);
+            if rel.to_str().is_some_and(|r| named.contains(r)) {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => deleted += 1,
+                Err(e) => tracing::warn!(error = %e, "attachment not deleted"),
+            }
+        }
+        let _ = std::fs::remove_dir(folder); // only when empty
+    }
+    if deleted > 0 {
+        tracing::info!(count = deleted, "attachments of no message deleted");
+    }
+}
+
 fn is_part_file(f: &str) -> bool {
     f.starts_with("parts/") && !f.split('/').any(|c| c == ".." || c.is_empty())
 }
@@ -636,6 +752,8 @@ pub enum SendError {
     Store(omatel_store::Error),
     /// The caller's mistake: a file that isn't there, a missing type.
     Invalid(String),
+    /// An attachment that can't go as an MMS, and why, for the owner.
+    Refused(String),
 }
 
 impl From<omatel_store::Error> for SendError {
@@ -648,45 +766,66 @@ impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SendError::Store(e) => write!(f, "message store: {e}"),
-            SendError::Invalid(m) => f.write_str(m),
+            SendError::Invalid(m) | SendError::Refused(m) => f.write_str(m),
         }
     }
 }
 
+/// Whether these attachments (path, MIME type) can go: they are there, and
+/// together within the carrier's limits. By their sizes alone; nothing is
+/// read or copied. Returns the most bytes the attachments may have.
+pub async fn check(
+    agent: &Agent,
+    text: &str,
+    files: &[(String, String)],
+) -> Result<u64, SendError> {
+    let mut size = text.len() as u64;
+    for (path, mime) in files {
+        let len = match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() > 0 => m.len(),
+            _ => return Err(cant_read(path)),
+        };
+        size = size.saturating_add(len);
+        if !mime.contains('/') {
+            return Err(SendError::Invalid("An attachment has no MIME type".into()));
+        }
+    }
+    let service = agent.mms.lock().unwrap().services.first().cloned();
+    let limits = match service {
+        Some(s) => match service_proxy(agent, s).await {
+            Ok(p) => limits(agent, &p).await,
+            Err(_) => Limits::default(),
+        },
+        None => Limits::default(),
+    };
+    match limits.refuse(size, files.len()) {
+        Some(why) => Err(SendError::Refused(why)),
+        None => Ok(limits.size().saturating_sub(text.len() as u64)),
+    }
+}
+
+fn cant_read(path: &str) -> SendError {
+    SendError::Invalid(format!("Can't read the attachment {}", file_name(path)))
+}
+
 /// Queue an MMS to a conversation: stored with copies of the attachment
-/// files (path, MIME type), then sent in the background.
+/// files (path, MIME type), then sent in the background. Nothing is stored
+/// or left behind when it is refused.
 pub async fn send(
     agent: &Arc<Agent>,
     conversation: i64,
     text: &str,
     files: &[(String, String)],
 ) -> Result<i64, SendError> {
-    for (path, mime) in files {
-        let ok = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0);
-        if !ok {
-            return Err(SendError::Invalid(format!(
-                "Can't read the attachment {}",
-                file_name(path)
-            )));
-        }
-        if !mime.contains('/') {
-            return Err(SendError::Invalid("An attachment has no MIME type".into()));
-        }
-    }
+    let max = check(agent, text, files).await?;
+    let folder = Folder::new(&agent.cfg.data_dir);
+    let parts = copy_in(&folder, files, max)?;
     let id = agent
         .messages
         .lock()
         .unwrap()
-        .insert_outgoing_mms(conversation, text)?;
-    match copy_in(&agent.cfg.data_dir, id, files) {
-        Ok(parts) => agent.messages.lock().unwrap().add_parts(id, &parts)?,
-        Err(e) => {
-            tracing::warn!(error = %e, "attachment not copied");
-            let _ = agent.messages.lock().unwrap().delete_message(id);
-            sweep_files(agent);
-            return Err(SendError::Invalid("Can't read an attachment".into()));
-        }
-    }
+        .insert_outgoing_mms(conversation, text, &parts)?;
+    folder.keep();
     iface::messages_changed(agent, conversation).await;
     tokio::spawn(deliver(agent.clone(), conversation, id));
     Ok(id)
@@ -738,32 +877,31 @@ pub(crate) async fn deliver(agent: Arc<Agent>, conversation: i64, id: i64) {
     let Some(service) = service else {
         return fail(&agent, id, NOT_RUNNING).await;
     };
-    let proxy = match MmsServiceProxy::builder(&agent.session)
-        .path(service)
-        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
-    {
-        Ok(b) => b.build().await,
-        Err(e) => Err(e),
-    };
-    let Ok(proxy) = proxy else {
+    let Ok(proxy) = service_proxy(&agent, service).await else {
         return fail(&agent, id, NOT_RUNNING).await;
     };
-    let size: i64 = parts.iter().map(|p| p.size).sum::<i64>() + body.len() as i64;
-    if let Some(why) = over_limits(&proxy, size, parts.len()).await {
+    let size = parts.iter().map(|p| p.size.max(0) as u64).sum::<u64>() + body.len() as u64;
+    if let Some(why) = limits(&agent, &proxy).await.refuse(size, parts.len()) {
         return fail(&agent, id, &why).await;
     }
-    let dir = agent.cfg.data_dir.join(format!("parts/out-{id}"));
     let mut files: Vec<(String, String, String)> = Vec::new();
-    let text_file = dir.join("text.txt");
+    // The text goes as a file too, in a folder that goes with this call.
+    let text_folder = Folder::new(&agent.cfg.data_dir);
     if !body.trim().is_empty() {
-        if let Err(e) = write_private(&text_file, body.as_bytes()) {
+        let mut used = parts
+            .iter()
+            .map(|p| file_name(&p.file).to_string())
+            .collect();
+        let name = unique_name("text.txt", &mut used);
+        if let Err(e) = text_folder.write(&name, "text/plain".into(), body.as_bytes()) {
             tracing::warn!(error = %e, "MMS text not written");
             return fail(&agent, id, "Couldn't prepare the message").await;
         }
+        let path = text_folder.path.join(&name);
         files.push((
-            "text.txt".into(),
+            name,
             "text/plain".into(),
-            text_file.to_string_lossy().into_owned(),
+            path.to_string_lossy().into_owned(),
         ));
     }
     for p in &parts {
@@ -783,10 +921,14 @@ pub(crate) async fn deliver(agent: Arc<Agent>, conversation: i64, id: i64) {
         .collect();
     let result = {
         let _sending = agent.mms_send.lock().await;
-        let r = proxy
-            .send_message(&recipients, &options, &attachments)
-            .await;
-        if let Ok(path) = &r {
+        // Without an end to the wait, an mmsd-tng that hangs would keep
+        // this lock, and with it every later message.
+        let r = tokio::time::timeout(
+            agent.cfg.mms_timeout,
+            proxy.send_message(&recipients, &options, &attachments),
+        )
+        .await;
+        if let Ok(Ok(path)) = &r {
             let _ = agent
                 .messages
                 .lock()
@@ -804,38 +946,76 @@ pub(crate) async fn deliver(agent: Arc<Agent>, conversation: i64, id: i64) {
         r
     };
     // mmsd-tng read the files during the call; the text copy can go.
-    let _ = std::fs::remove_file(&text_file);
+    drop(text_folder);
     match result {
-        Ok(path) => tracing::info!(path = %path, message_id = id, "MMS handed to mmsd-tng"),
-        Err(e) => {
+        Ok(Ok(path)) => tracing::info!(path = %path, message_id = id, "MMS handed to mmsd-tng"),
+        Err(_) => fail(&agent, id, "The MMS service didn't answer").await,
+        Ok(Err(e)) => {
             tracing::warn!(message_id = id, error = %e, "mmsd-tng refused the MMS");
             fail(&agent, id, &refusal(&e)).await;
         }
     }
 }
 
+async fn service_proxy(
+    agent: &Agent,
+    service: OwnedObjectPath,
+) -> zbus::Result<MmsServiceProxy<'static>> {
+    MmsServiceProxy::builder(&agent.session)
+        .path(service)?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .await
+}
+
 /// The carrier's limits as mmsd-tng knows them, checked first so the
 /// reason is clear (mmsd-tng only answers "invalid arguments").
-async fn over_limits(proxy: &MmsServiceProxy<'_>, size: i64, count: usize) -> Option<String> {
-    let props = proxy.get_properties().await.ok()?;
-    let max_size = props
-        .get("TotalMaxAttachmentSize")
-        .and_then(|v| i32::try_from(v).ok());
-    let max_count = props
-        .get("MaxAttachments")
-        .and_then(|v| i32::try_from(v).ok());
-    if let Some(max) = max_size.filter(|m| *m > 0 && size > *m as i64) {
-        return Some(format!(
-            "Too big for MMS: {} KB, the limit is {} KB",
-            (size + 1023) / 1024,
-            max / 1024
-        ));
+#[derive(Default)]
+struct Limits {
+    size: Option<u64>,
+    count: Option<usize>,
+}
+
+async fn limits(agent: &Agent, proxy: &MmsServiceProxy<'_>) -> Limits {
+    let answer = tokio::time::timeout(agent.cfg.mms_timeout, proxy.get_properties()).await;
+    let Ok(Ok(props)) = answer else {
+        return Limits::default();
+    };
+    let positive = |key: &str| {
+        props
+            .get(key)
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|n| *n > 0)
+    };
+    Limits {
+        size: positive("TotalMaxAttachmentSize").map(|n| n as u64),
+        count: positive("MaxAttachments").map(|n| n as usize),
     }
-    // The text goes as one more attachment.
-    if let Some(max) = max_count.filter(|m| *m > 0 && count + 1 > *m as usize) {
-        return Some(format!("Too many attachments: at most {}", max - 1));
+}
+
+impl Limits {
+    /// The most bytes a message may have.
+    fn size(&self) -> u64 {
+        self.size.unwrap_or(MAX_UNKNOWN)
     }
-    None
+
+    /// Why a message of `size` bytes with `count` attachments can't go.
+    fn refuse(&self, size: u64, count: usize) -> Option<String> {
+        if size > self.size() {
+            return Some(format!(
+                "Too big for MMS: {} KB, the limit is {} KB",
+                size.div_ceil(1024),
+                self.size() / 1024
+            ));
+        }
+        // The text goes as one more attachment.
+        match self.count {
+            Some(max) if count + 1 > max => {
+                Some(format!("Too many attachments: at most {}", max - 1))
+            }
+            _ => None,
+        }
+    }
 }
 
 fn refusal(e: &zbus::Error) -> String {
@@ -852,22 +1032,42 @@ fn refusal(e: &zbus::Error) -> String {
     }
 }
 
-/// Copy the caller's files into `parts/out-<id>/`.
-fn copy_in(data_dir: &Path, id: i64, files: &[(String, String)]) -> std::io::Result<Vec<NewPart>> {
-    let dir = format!("parts/out-{id}");
+/// Copy the caller's files into a message's folder, at most `max` bytes
+/// together (a file may have grown since [`check`]), pictures and videos
+/// without their metadata.
+fn copy_in(
+    folder: &Folder,
+    files: &[(String, String)],
+    max: u64,
+) -> Result<Vec<NewPart>, SendError> {
+    use std::io::Read;
+    let mut left = max;
     let mut used = HashSet::new();
     let mut parts = Vec::new();
     for (path, mime) in files {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|f| f.take(left + 1).read_to_end(&mut bytes))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "attachment not read");
+                cant_read(path)
+            })?;
+        left = left
+            .checked_sub(bytes.len() as u64)
+            .ok_or_else(|| SendError::Refused("Too big for MMS".into()))?;
+        let bytes = metadata::strip(bytes).map_err(|_| {
+            SendError::Refused(format!(
+                "{} may say where it was taken, and that can't be removed. Send it as a JPEG",
+                file_name(path)
+            ))
+        })?;
         let mime = base_mime(mime);
-        let name = unique_name(&safe_name(file_name(path), &mime), &mut used);
-        let rel = format!("{dir}/{name}");
-        let bytes = std::fs::read(path)?;
-        write_private(&data_dir.join(&rel), &bytes)?;
-        parts.push(NewPart {
-            mime,
-            file: rel,
-            size: bytes.len() as i64,
-        });
+        let name = unique_name(&own_name(file_name(path), &mime), &mut used);
+        let part = folder.write(&name, mime, &bytes).map_err(|e| {
+            tracing::warn!(error = %e, "attachment not copied");
+            SendError::Store(e.into())
+        })?;
+        parts.push(part);
     }
     Ok(parts)
 }
@@ -942,16 +1142,8 @@ pub(crate) fn attachments(props: &Props) -> Vec<Attachment> {
 }
 
 /// The message's text (its text/plain parts) and its other parts, copied
-/// into `parts/<uuid>/` under `data_dir`.
-pub(crate) fn content(
-    data_dir: &Path,
-    path: &str,
-    attachments: &[Attachment],
-) -> std::io::Result<(String, Vec<NewPart>)> {
-    let dir = format!(
-        "parts/{}",
-        safe_component(path.rsplit('/').next().unwrap_or(""))
-    );
+/// into the message's folder.
+fn content(folder: &Folder, attachments: &[Attachment]) -> std::io::Result<(String, Vec<NewPart>)> {
     let mut texts = Vec::new();
     let mut parts = Vec::new();
     let mut used = HashSet::new();
@@ -966,13 +1158,7 @@ pub(crate) fn content(
             continue;
         }
         let name = unique_name(&safe_name(&a.id, &mime), &mut used);
-        let rel = format!("{dir}/{name}");
-        write_private(&data_dir.join(&rel), &bytes)?;
-        parts.push(NewPart {
-            mime,
-            file: rel,
-            size: bytes.len() as i64,
-        });
+        parts.push(folder.write(&name, mime, &bytes)?);
     }
     let text = texts
         .iter()
@@ -1099,19 +1285,36 @@ fn safe_component(s: &str) -> String {
     }
 }
 
-/// A file name for a part: its content id cleaned up (they are often
-/// "<image1.jpg>" or empty), with an extension from its type if it has none.
+/// A file name for a received part: its content id cleaned up (they are
+/// often "<image1.jpg>" or empty), with the extension of its type and
+/// never the sender's: a picture named "photo.html" would open as a page.
 pub(crate) fn safe_name(id: &str, mime: &str) -> String {
-    let id = file_name(id.trim().trim_matches(['<', '>', '"']));
-    let mut name = safe_component(id);
-    if !name.contains('.') {
-        name.push_str(extension(mime));
+    let name = safe_component(file_name(id.trim().trim_matches(['<', '>', '"'])));
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => &name,
+    };
+    let stem = stem.trim_end_matches('.');
+    // ASCII only, so any length is a character boundary.
+    format!("{}{}", &stem[..stem.len().min(MAX_NAME)], extension(mime))
+}
+
+/// A file name for something the owner sends: their own, so its extension
+/// stays when the type isn't one we know.
+fn own_name(name: &str, mime: &str) -> String {
+    let safe = safe_name(name, mime);
+    let own = safe_component(name);
+    match (extension(mime), own.rsplit_once('.')) {
+        (".bin", Some((stem, ext))) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 10 => {
+            format!("{}.{ext}", safe.trim_end_matches(".bin"))
+        }
+        _ => safe,
     }
-    name
 }
 
 fn extension(mime: &str) -> &'static str {
     match mime {
+        "text/plain" => ".txt",
         "image/jpeg" | "image/jpg" => ".jpg",
         "image/png" => ".png",
         "image/gif" => ".gif",
@@ -1120,9 +1323,16 @@ fn extension(mime: &str) -> &'static str {
         "image/bmp" => ".bmp",
         "video/mp4" => ".mp4",
         "video/3gpp" => ".3gp",
+        "video/3gpp2" => ".3g2",
+        "video/quicktime" => ".mov",
+        "video/webm" => ".webm",
         "audio/amr" => ".amr",
-        "audio/mpeg" => ".mp3",
-        "audio/mp4" => ".m4a",
+        "audio/3gpp" => ".3ga",
+        "audio/aac" => ".aac",
+        "audio/mpeg" | "audio/mp3" => ".mp3",
+        "audio/mp4" | "audio/x-m4a" => ".m4a",
+        "audio/ogg" => ".ogg",
+        "audio/wav" | "audio/x-wav" => ".wav",
         "text/x-vcard" | "text/vcard" => ".vcf",
         "text/x-vcalendar" | "text/calendar" => ".ics",
         "application/pdf" => ".pdf",
@@ -1244,6 +1454,19 @@ mod tests {
         assert_eq!(safe_name("", "image/png"), "part.png");
         assert_eq!(safe_name("../../etc/passwd", "text/x-vcard"), "passwd.vcf");
         assert_eq!(safe_name("my photo", "image/jpeg"), "my_photo.jpg");
+        // The type decides the extension, not the sender.
+        assert_eq!(safe_name("photo.html", "image/jpeg"), "photo.jpg");
+        assert_eq!(safe_name("x.desktop", "image/png"), "x.png");
+        assert_eq!(safe_name("x.desktop", "application/octet-stream"), "x.bin");
+        assert_eq!(safe_name("x.svg", "image/svg+xml"), "x.bin");
+        assert_eq!(safe_name(".desktop", "image/png"), "desktop.png");
+        assert_eq!(safe_name("a..html", "image/png"), "a.png");
+        let long = safe_name(&"x".repeat(300), "image/png");
+        assert_eq!(long.len(), MAX_NAME + 4);
+        // What the owner sends keeps its own, when the type is unknown.
+        assert_eq!(own_name("notes.zip", "application/zip"), "notes.zip");
+        assert_eq!(own_name("IMG_1.JPEG", "image/jpeg"), "IMG_1.jpg");
+        assert_eq!(own_name("README", "application/x-foo"), "README.bin");
         let mut used = HashSet::new();
         assert_eq!(unique_name("a.jpg", &mut used), "a.jpg");
         assert_eq!(unique_name("a.jpg", &mut used), "a-2.jpg");
@@ -1308,9 +1531,9 @@ mod tests {
             len,
         };
         let data = dir.path().join("data");
+        let folder = Folder::new(&data);
         let (text, parts) = content(
-            &data,
-            "/org/ofono/mms/modemmanager/abc123",
+            &folder,
             &[
                 att("smil", "application/smil", 6, 7),
                 att("text.txt", "text/plain;charset=utf-8", 13, 6),
@@ -1320,11 +1543,49 @@ mod tests {
         .unwrap();
         assert_eq!(text, "hello");
         assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].file, "parts/abc123/pic.png");
+        assert_eq!(parts[0].file, format!("{}/pic.png", folder.rel));
+        assert!(is_part_file(&parts[0].file));
         assert_eq!(parts[0].size, 7);
         assert_eq!(
             std::fs::read(data.join(&parts[0].file)).unwrap(),
             b"PNGDATA"
         );
+        // Not kept: gone, with what is in it.
+        let path = folder.path.clone();
+        drop(folder);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_go_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, bytes).unwrap();
+            (p.to_string_lossy().into_owned(), "x/y".to_string())
+        };
+        let good = file("good.txt", b"0123456789");
+        let gone = (
+            dir.path().join("gone.txt").to_string_lossy().into_owned(),
+            "x/y".to_string(),
+        );
+        let data = dir.path().join("data");
+        let copy = |files: &[(String, String)], max| {
+            let folder = Folder::new(&data);
+            copy_in(&folder, files, max).map(|p| p.len())
+        };
+        assert_eq!(copy(&[good.clone(), good.clone()], 20).unwrap(), 2);
+        assert!(matches!(
+            copy(&[good.clone(), gone], 20),
+            Err(SendError::Invalid(_))
+        ));
+        // Grown since it was checked.
+        assert!(matches!(
+            copy(&[good.clone(), good.clone()], 19),
+            Err(SendError::Refused(_))
+        ));
+        let raw = file("photo.dng", b"II*\0raw");
+        assert!(matches!(copy(&[good, raw], 99), Err(SendError::Refused(_))));
+        assert!(folders(&data).is_empty());
     }
 }

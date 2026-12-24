@@ -18,6 +18,7 @@
 //! `files_forgotten` by trigger: the agent deletes those from mmsd-tng and
 //! from disk later, and a forgotten path is never imported again.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -483,7 +484,7 @@ impl MessageStore {
 
     /// Add an outgoing message written at `now` (ms), for imports and demos.
     pub fn insert_outgoing_at(&self, conversation: i64, body: &str, now: i64) -> Result<i64> {
-        self.insert_outgoing_with(conversation, body, now, "sms")
+        self.insert_outgoing_with(conversation, body, now, "sms", &[])
     }
 
     fn insert_outgoing_with(
@@ -492,6 +493,7 @@ impl MessageStore {
         body: &str,
         now: i64,
         transport: &str,
+        parts: &[NewPart],
     ) -> Result<i64> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -500,6 +502,7 @@ impl MessageStore {
             params![conversation, body, now, transport],
         )?;
         let id = tx.last_insert_rowid();
+        insert_parts(&tx, id, parts)?;
         tx.execute(
             "UPDATE conversations SET last_at = max(last_at, ?2), draft = '', draft_at = NULL WHERE id = ?1",
             params![conversation, now],
@@ -595,17 +598,22 @@ impl MessageStore {
         Ok(Some(id))
     }
 
-    /// Add an outgoing MMS in the `sending` state; its attachments follow
-    /// with [`MessageStore::add_parts`] once they are copied.
-    pub fn insert_outgoing_mms(&self, conversation: i64, body: &str) -> Result<i64> {
-        self.insert_outgoing_with(conversation, body, now_ms(), "mms")
+    /// Add an outgoing MMS in the `sending` state with its attachments,
+    /// already copied in, in one transaction.
+    pub fn insert_outgoing_mms(
+        &self,
+        conversation: i64,
+        body: &str,
+        parts: &[NewPart],
+    ) -> Result<i64> {
+        self.insert_outgoing_with(conversation, body, now_ms(), "mms", parts)
     }
 
-    pub fn add_parts(&self, message: i64, parts: &[NewPart]) -> Result<()> {
-        let tx = self.conn.unchecked_transaction()?;
-        insert_parts(&tx, message, parts)?;
-        tx.commit()?;
-        Ok(())
+    /// Every attachment file a message names.
+    pub fn part_files(&self) -> Result<HashSet<String>> {
+        let mut st = self.conn.prepare("SELECT file FROM parts")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// A message's attachments, in the order they were added.
@@ -1356,11 +1364,16 @@ mod tests {
         let c = s
             .conversation_for("+12025550164,+12025550165", &[])
             .unwrap();
-        let handed = s.insert_outgoing_mms(c, "to mmsd").unwrap();
-        s.add_parts(handed, &[part("parts/out-1/p.png")]).unwrap();
+        let handed = s
+            .insert_outgoing_mms(c, "to mmsd", &[part("parts/x/p.png")])
+            .unwrap();
+        assert_eq!(
+            s.part_files().unwrap(),
+            HashSet::from(["parts/x/p.png".to_string()])
+        );
         s.set_mms_path(handed, "/org/ofono/mms/modemmanager/c1")
             .unwrap();
-        let queued = s.insert_outgoing_mms(c, "not yet").unwrap();
+        let queued = s.insert_outgoing_mms(c, "not yet", &[]).unwrap();
         assert_eq!(s.message(handed).unwrap().unwrap().transport, "mms");
         assert_eq!(s.parts(handed).unwrap().len(), 1);
         assert_eq!(s.fail_interrupted().unwrap(), vec![queued]);

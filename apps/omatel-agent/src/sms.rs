@@ -41,6 +41,7 @@ pub async fn handle_incoming(agent: Arc<Agent>, path: OwnedObjectPath) {
             }
             Err(e) => {
                 tracing::error!(path = %key, error = %e, "SMS not stored; it stays on the modem");
+                notify_not_saved(&agent).await;
                 break;
             }
         }
@@ -100,6 +101,23 @@ async fn store_one(agent: &Arc<Agent>, path: &OwnedObjectPath) -> anyhow::Result
         None => tracing::info!(path = %path, "SMS already stored (a duplicate)"),
     }
     Ok(())
+}
+
+/// Tell the owner that a message arrived and couldn't be stored: until it
+/// is, Messages can't show it. One notification for all of them, with
+/// nothing about who wrote.
+pub async fn notify_not_saved(agent: &Agent) {
+    let mut n = Notification::new(
+        MESSAGES,
+        "A message couldn't be saved",
+        "The storage may be full. The message is kept and tried again when the phone restarts.",
+    );
+    n.category = "im.error".into();
+    n.replaces = agent.notes.lock().unwrap().not_saved.unwrap_or(0);
+    match agent.notifier.show(&n).await {
+        Ok(id) => agent.notes.lock().unwrap().not_saved = Some(id),
+        Err(e) => tracing::warn!(error = %e, "no notification about a message not saved"),
+    }
 }
 
 /// Show, update or withdraw a conversation's notification.
@@ -284,7 +302,9 @@ pub async fn send(agent: &Arc<Agent>, conversation: i64, text: &str) -> omatel_s
             .await
             .map_err(|e| match e {
                 mms::SendError::Store(e) => e,
-                mms::SendError::Invalid(m) => omatel_store::Error::Format(m),
+                mms::SendError::Invalid(m) | mms::SendError::Refused(m) => {
+                    omatel_store::Error::Format(m)
+                }
             });
     }
     let id = agent

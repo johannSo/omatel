@@ -39,6 +39,8 @@ apps depend on them as git dependencies pinned to a release tag:
   group conversations, in and out. mmsd-tng (a user service on the session
   bus) does the network side; the agent stores what it receives, with the
   attachments copied into its data directory, and hands it what you send.
+  Pictures and videos are sent without their metadata, so not where they
+  were taken.
 
 > **Emergency calls (911, 112) don't work on this phone yet. Keep another
 > phone for emergencies.** The agent refuses emergency numbers, and Phone
