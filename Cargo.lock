@@ -1012,9 +1012,10 @@ dependencies = [
 
 [[package]]
 name = "omatel-agent"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "futures-util",
  "omatel-api",
@@ -1023,18 +1024,20 @@ dependencies = [
  "omatel-mock",
  "omatel-notify",
  "omatel-store",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-journald",
  "tracing-subscriber",
+ "uuid",
  "zbus",
 ]
 
 [[package]]
 name = "omatel-api"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -1045,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "omatel-contacts"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "phonenumber",
  "tempfile",
@@ -1055,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "omatel-mm"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1068,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "omatel-mock"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1084,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "omatel-notify"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "futures-util",
  "omatel-mock",
@@ -1095,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "omatel-store"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "omatel-contacts",
  "rusqlite",
@@ -1108,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "omatel-theme"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "gtk4",
  "libadwaita",
@@ -1835,6 +1838,7 @@ version = "1.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cc1186384beb7dd8eedea376413fd654937285ea6c9cfbb928dc3043ea4b606"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

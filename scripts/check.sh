@@ -18,5 +18,7 @@ cargo fmt --all --check
 echo "== clippy"
 cargo clippy --workspace --all-targets --locked -- -D warnings
 echo "== test"
+# The tests read US numbers; without this the region is the machine's.
+export OMATEL_REGION=US
 cargo test --workspace --locked
 echo "CHECK PASS"
