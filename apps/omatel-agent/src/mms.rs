@@ -1057,7 +1057,7 @@ fn copy_in(
             .ok_or_else(|| SendError::Refused("Too big for MMS".into()))?;
         let bytes = metadata::strip(bytes).map_err(|_| {
             SendError::Refused(format!(
-                "{} may say where it was taken, and that can't be removed. Send it as a JPEG",
+                "{} may say where it was taken, and that can't be removed. Send it as a JPEG or MP4",
                 file_name(path)
             ))
         })?;

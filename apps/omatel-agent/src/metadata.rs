@@ -12,8 +12,9 @@
 //! - **MP4, MOV, 3GP:** the metadata boxes are blanked in place, so the
 //!   offsets into the media data still hold. A track of its own with
 //!   positions (some action cameras) is not recognized.
-//! - **HEIF, AVIF, JPEG XL and TIFF** (camera raw files too) can hold a
-//!   location that can't be cut out this simply: refused.
+//! - **HEIF, AVIF, JPEG XL, TIFF** (camera raw files too), **WebM,
+//!   Matroska and AVI** can hold a location that can't be cut out this
+//!   simply: refused.
 //!
 //! How the picture is turned is kept, as the only thing left in its Exif
 //! data: without it, a phone's portrait photos would arrive on their side.
@@ -39,7 +40,9 @@ pub fn strip(mut bytes: Vec<u8>) -> Result<Vec<u8>, Unclean> {
         return gif(b).ok_or(Unclean);
     }
     let raw = b.starts_with(b"II*\0") || b.starts_with(b"MM\0*");
-    if raw || b.starts_with(b"\0\0\0\x0cJXL ") || is_heif(b) {
+    let matroska = b.starts_with(b"\x1a\x45\xdf\xa3"); // WebM too
+    let avi = b.starts_with(b"RIFF") && b.get(8..12) == Some(b"AVI ");
+    if raw || matroska || avi || b.starts_with(b"\0\0\0\x0cJXL ") || is_heif(b) {
         return Err(Unclean);
     }
     if matches!(
@@ -47,7 +50,7 @@ pub fn strip(mut bytes: Vec<u8>) -> Result<Vec<u8>, Unclean> {
         Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
     ) {
         let end = bytes.len();
-        return match blank_boxes(&mut bytes, 0, end) {
+        return match blank_boxes(&mut bytes, 0, end, 0) {
             Some(()) => Ok(bytes),
             None => Err(Unclean),
         };
@@ -357,8 +360,12 @@ fn is_heif(b: &[u8]) -> bool {
 }
 
 /// Turn the metadata boxes between `at` and `end` into free space of the
-/// same size, zeroed.
-fn blank_boxes(b: &mut [u8], mut at: usize, end: usize) -> Option<()> {
+/// same size, zeroed. Real files nest two deep here; one made to nest
+/// without end is refused before it uses up the stack.
+fn blank_boxes(b: &mut [u8], mut at: usize, end: usize, depth: u8) -> Option<()> {
+    if depth > 4 {
+        return None;
+    }
     while at < end {
         let mut header = 8;
         let kind: [u8; 4] = b.get(at + 4..at + 8)?.try_into().ok()?;
@@ -379,7 +386,7 @@ fn blank_boxes(b: &mut [u8], mut at: usize, end: usize) -> Option<()> {
             return None;
         }
         match &kind {
-            b"moov" | b"trak" | b"moof" | b"traf" => blank_boxes(b, at + header, next)?,
+            b"moov" | b"trak" | b"moof" | b"traf" => blank_boxes(b, at + header, next, depth + 1)?,
             b"udta" | b"meta" | b"uuid" => {
                 b[at + 4..at + 8].copy_from_slice(b"free");
                 b[at + header..next].fill(0);
@@ -612,6 +619,14 @@ mod tests {
     fn what_cannot_be_cleaned_is_refused_and_the_rest_left_alone() {
         assert_eq!(strip(boxed(b"ftyp", b"mif1\0\0\0\0heic")), Err(Unclean));
         assert_eq!(strip(b"II*\0raw".to_vec()), Err(Unclean));
+        assert_eq!(strip(b"\x1a\x45\xdf\xa3webm".to_vec()), Err(Unclean));
+        assert_eq!(strip(b"RIFF\0\0\0\0AVI LIST".to_vec()), Err(Unclean));
+        let nested = (0..100_000).fold(boxed(b"ftyp", b"isom\0\0\0\0"), |mut f, i| {
+            f.extend_from_slice(&((100_000 - i) * 8u32).to_be_bytes());
+            f.extend_from_slice(b"moov");
+            f
+        });
+        assert_eq!(strip(nested), Err(Unclean));
         for other in [&b"BEGIN:VCARD"[..], b"%PDF-1.7", b"", b"\xff"] {
             assert_eq!(strip(other.to_vec()).unwrap(), other);
         }
