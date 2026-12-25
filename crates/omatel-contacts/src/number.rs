@@ -44,8 +44,29 @@ fn pick_region(
 fn region_from_system_zone() -> Option<String> {
     let link = std::fs::read_link("/etc/localtime").ok()?;
     let (_, zone) = link.to_str()?.split_once("zoneinfo/")?;
-    let tab = std::fs::read_to_string("/usr/share/zoneinfo/zone.tab").ok()?;
-    region_from_zone_tab(&tab, zone)
+    let read = |name: &str| std::fs::read_to_string(format!("/usr/share/zoneinfo/{name}")).ok();
+    region_from_zone_tab(&read("zone.tab")?, zone)
+        .or_else(|| region_from_old_zone(&read("tzdata.zi")?, &read("zone1970.tab")?, zone))
+}
+
+/// The country of an older zone name that `zone.tab` leaves out
+/// (`Europe/Kiev`, `Asia/Calcutta`): the zone it links to in `tzdata.zi`, if
+/// `zone1970.tab` lists only one country for that. Links also join zones
+/// across borders (`Atlantic/Jan_Mayen` is a link to `Europe/Berlin`), so
+/// with more than one country the answer is None, as it is for a name
+/// without a slash (`EET` is a link to `Europe/Athens`; `Japan` is left out
+/// with it).
+fn region_from_old_zone(links: &str, tab: &str, zone: &str) -> Option<String> {
+    if !zone.contains('/') {
+        return None;
+    }
+    let target = links.lines().find_map(|l| {
+        let mut fields = l.split_ascii_whitespace();
+        (fields.next()? == "L").then_some(())?;
+        let target = fields.next()?;
+        (fields.next()? == zone).then_some(target)
+    })?;
+    region_from_zone_tab(tab, target).filter(|countries| !countries.contains(','))
 }
 
 /// A zone's country in tzdata's `zone.tab` (country, coordinates, zone and
@@ -283,6 +304,31 @@ mod tests {
         assert_eq!(region("America/New_York").as_deref(), Some("US"));
         assert_eq!(region("UTC"), None);
         assert_eq!(region("Europe"), None);
+    }
+
+    #[test]
+    fn region_from_an_older_zone_name() {
+        let links =
+            "# version 2026f\nR a 1916 o - Jun 14 23s 1 S\nZ Europe/Kyiv 2:2:4 - LMT 1880\n\
+                     L Europe/Kyiv Europe/Kiev\nL Asia/Kolkata Asia/Calcutta\n\
+                     L Europe/Berlin Atlantic/Jan_Mayen\n\
+                     L Europe/Athens EET\nL Etc/UTC Etc/Zulu\n";
+        let tab = "# comment\nUA\t+5026+03031\tEurope/Kyiv\tmost of Ukraine\n\
+                   IN\t+2232+08822\tAsia/Kolkata\nGR\t+3758+02343\tEurope/Athens\n\
+                   DE,DK,NO,SE,SJ\t+5230+01322\tEurope/Berlin\tmost of Germany\n";
+        let region = |zone| region_from_old_zone(links, tab, zone);
+        assert_eq!(region("Europe/Kiev").as_deref(), Some("UA"));
+        assert_eq!(region("Asia/Calcutta").as_deref(), Some("IN"));
+        // More than one country, no slash, no country, a current name, no link.
+        for zone in [
+            "Atlantic/Jan_Mayen",
+            "EET",
+            "Etc/Zulu",
+            "Europe/Kyiv",
+            "Mars/Base",
+        ] {
+            assert_eq!(region(zone), None, "{zone}");
+        }
     }
 
     #[test]
