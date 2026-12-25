@@ -502,8 +502,9 @@ fn merge_extra(into: &mut Contact, extra: Vec<String>) -> bool {
             if l.name == "PHOTO" {
                 into.has_photo = true;
             }
+            // `raw` keeps the space before the group that parse_line trims.
             let raw = match (&new_group, &l.group) {
-                (Some(g), Some(old)) => format!("{g}{}", &l.raw[old.len()..]),
+                (Some(g), Some(old)) => format!("{g}{}", &l.raw.trim_start()[old.len()..]),
                 _ => l.raw,
             };
             into.extra.push(raw);
@@ -1271,5 +1272,24 @@ BEGIN:VCARD\nVERSION:3.0\nFN:Robin Example\nTEL:+1 202 555 0199\nEND:VCARD\n";
         let r = b.import(vcf).unwrap();
         assert_eq!((r.added, r.merged, r.skipped), (0, 0, 2));
         assert_eq!(b.contacts().len(), 2);
+    }
+
+    #[test]
+    fn import_merges_grouped_lines_with_a_space_before_the_group() {
+        for space in ["\u{3000}", "\u{a0}"] {
+            let (_d, mut b) = book();
+            let known = contact("Robin Example", &["+1 202 555 0140"]);
+            b.save(&known).unwrap();
+            let vcf = format!(
+                "BEGIN:VCARD\nVERSION:3.0\nFN:Robin Example\nTEL:+1 202 555 0140\n\
+{space}ab.ADR:;;Example St\nab.X-ABLabel:Cabin\nEND:VCARD\n"
+            );
+            let r = b.import(&vcf).unwrap();
+            assert_eq!((r.added, r.merged, r.skipped), (0, 1, 0));
+            assert_eq!(
+                b.contacts()[0].extra,
+                ["item1.ADR:;;Example St", "item1.X-ABLabel:Cabin"]
+            );
+        }
     }
 }
