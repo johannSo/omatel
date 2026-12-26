@@ -2,30 +2,35 @@
 //! Takes the metadata out of a picture or video before it is sent: where
 //! and when it was taken, with which phone, and by whom.
 //!
-//! The file is recognized by its content, never by its name or type, and
-//! the image data is copied as it is, not encoded again:
+//! What can be cleaned is recognized by its content, never by its name or
+//! type, and the image data is copied as it is, not encoded again:
 //!
 //! - **JPEG:** every application segment and comment goes, but JFIF, the
 //!   color profile and Adobe's color transform. Whatever follows the end of
 //!   the picture (a motion photo's video, a second picture) goes too.
 //! - **PNG, WebP, GIF:** only what decides how the picture looks stays.
 //! - **MP4, MOV, 3GP:** the metadata boxes are blanked in place, so the
-//!   offsets into the media data still hold. A track of its own with
-//!   positions (some action cameras) is not recognized.
+//!   offsets into the media data still hold, and the times the video and
+//!   its tracks were made are zeroed. A track of its own with positions
+//!   (some action cameras) is not recognized.
 //! - **HEIF, AVIF, JPEG XL, TIFF** (camera raw files too), **WebM,
 //!   Matroska and AVI** can hold a location that can't be cut out this
 //!   simply: refused.
+//! - **Any other picture or video**, by the type it is sent as: refused,
+//!   as nothing here knows what it holds.
 //!
 //! How the picture is turned is kept, as the only thing left in its Exif
 //! data: without it, a phone's portrait photos would arrive on their side.
 
-/// The file can hold a location and it couldn't be taken out.
+/// The file can hold a location and it couldn't be taken out, or it is a
+/// picture or video of a kind not known here.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unclean;
 
-/// `bytes` without its metadata. Files of any other kind come back as
-/// they are.
-pub fn strip(mut bytes: Vec<u8>) -> Result<Vec<u8>, Unclean> {
+/// `bytes` without its metadata. `mime` is the type the file is sent as, in
+/// lower case: a picture or video that isn't recognized is refused, and
+/// files of any other kind come back as they are.
+pub fn strip(mut bytes: Vec<u8>, mime: &str) -> Result<Vec<u8>, Unclean> {
     let b = bytes.as_slice();
     if b.starts_with(&[0xff, 0xd8, 0xff]) {
         return jpeg(b).ok_or(Unclean);
@@ -39,7 +44,7 @@ pub fn strip(mut bytes: Vec<u8>) -> Result<Vec<u8>, Unclean> {
     if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
         return gif(b).ok_or(Unclean);
     }
-    let raw = b.starts_with(b"II*\0") || b.starts_with(b"MM\0*");
+    let raw = RAW.iter().any(|magic| b.starts_with(magic)) || b.get(6..14) == Some(b"HEAPCCDR");
     let matroska = b.starts_with(b"\x1a\x45\xdf\xa3"); // WebM too
     let avi = b.starts_with(b"RIFF") && b.get(8..12) == Some(b"AVI ");
     if raw || matroska || avi || b.starts_with(b"\0\0\0\x0cJXL ") || is_heif(b) {
@@ -49,14 +54,36 @@ pub fn strip(mut bytes: Vec<u8>) -> Result<Vec<u8>, Unclean> {
         b.get(4..8),
         Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip")
     ) {
+        // A picture in an MP4's boxes is a relative of HEIF.
+        if mime.starts_with("image/") {
+            return Err(Unclean);
+        }
         let end = bytes.len();
         return match blank_boxes(&mut bytes, 0, end, 0) {
             Some(()) => Ok(bytes),
             None => Err(Unclean),
         };
     }
+    if mime.starts_with("image/") || mime.starts_with("video/") {
+        return Err(Unclean);
+    }
     Ok(bytes)
 }
+
+/// How TIFF and the camera raw files start: TIFF itself (DNG, NEF, ARW and
+/// CR2 too), Olympus, Panasonic, Fujifilm, Sigma and Minolta. Canon's older
+/// one has its mark further in.
+const RAW: &[&[u8]] = &[
+    b"II*\0",
+    b"MM\0*",
+    b"IIRO",
+    b"IIRS",
+    b"MMOR",
+    b"IIU\0",
+    b"FUJIFILMCCD-RAW",
+    b"FOVb",
+    b"\0MRM",
+];
 
 fn be16(b: &[u8], at: usize) -> Option<usize> {
     let v = b.get(at..at + 2)?;
@@ -355,13 +382,15 @@ fn is_heif(b: &[u8]) -> bool {
                 | b"msf1"
                 | b"avif"
                 | b"avis"
+                | b"crx " // Canon's newer raw files
         )
     })
 }
 
 /// Turn the metadata boxes between `at` and `end` into free space of the
-/// same size, zeroed. Real files nest two deep here; one made to nest
-/// without end is refused before it uses up the stack.
+/// same size, zeroed, and zero the times in the headers. Real files nest
+/// three deep here; one made to nest without end is refused before it uses
+/// up the stack.
 fn blank_boxes(b: &mut [u8], mut at: usize, end: usize, depth: u8) -> Option<()> {
     if depth > 4 {
         return None;
@@ -386,8 +415,24 @@ fn blank_boxes(b: &mut [u8], mut at: usize, end: usize, depth: u8) -> Option<()>
             return None;
         }
         match &kind {
-            b"moov" | b"trak" | b"moof" | b"traf" => blank_boxes(b, at + header, next, depth + 1)?,
-            b"udta" | b"meta" | b"uuid" => {
+            b"moov" | b"trak" | b"mdia" | b"moof" | b"traf" => {
+                blank_boxes(b, at + header, next, depth + 1)?
+            }
+            // When it was made and last changed: two times of 32 bits, or
+            // of 64 in version 1. Zero is "not set".
+            b"mvhd" | b"tkhd" | b"mdhd" => {
+                let times = at + header + 4;
+                let len = match b[at + header..next].first()? {
+                    0 => 8,
+                    1 => 16,
+                    _ => return None,
+                };
+                b[..next].get_mut(times..times + len)?.fill(0);
+            }
+            // A compressed header: what is in it can't be seen here.
+            b"cmov" => return None,
+            // `prft` is the clock of whoever wrote a live video.
+            b"udta" | b"meta" | b"uuid" | b"prft" => {
                 b[at + 4..at + 8].copy_from_slice(b"free");
                 b[at + header..next].fill(0);
             }
@@ -403,6 +448,12 @@ mod tests {
     use super::*;
 
     const SECRET: &[u8] = b"GPS 40.6892,-74.0445";
+
+    /// As a file whose type says nothing: what is recognized is so by its
+    /// content.
+    fn strip(b: Vec<u8>) -> Result<Vec<u8>, Unclean> {
+        super::strip(b, "application/octet-stream")
+    }
 
     fn holds(b: &[u8], what: &[u8]) -> bool {
         b.windows(what.len()).any(|w| w == what)
@@ -589,11 +640,26 @@ mod tests {
         [&((data.len() + 8) as u32).to_be_bytes()[..], kind, data].concat()
     }
 
+    /// A header box's data: its version, no flags, the two times, the rest.
+    fn times(version: u8, time: &[u8], rest: &[u8]) -> Vec<u8> {
+        [&[version, 0, 0, 0], time, time, rest].concat()
+    }
+
     #[test]
     fn a_video_keeps_its_offsets() {
-        let trak = [boxed(b"tkhd", b"t"), boxed(b"udta", SECRET)].concat();
+        let mdia = [
+            boxed(b"mdhd", &times(1, b"TIMETIME", b"scale")),
+            boxed(b"minf", b"tables"),
+        ]
+        .concat();
+        let trak = [
+            boxed(b"tkhd", &times(0, b"TIME", b"track")),
+            boxed(b"mdia", &mdia),
+            boxed(b"udta", SECRET),
+        ]
+        .concat();
         let moov = [
-            boxed(b"mvhd", b"m"),
+            boxed(b"mvhd", &times(0, b"TIME", b"movie")),
             boxed(b"trak", &trak),
             boxed(b"udta", SECRET),
             boxed(b"meta", SECRET),
@@ -603,16 +669,38 @@ mod tests {
             boxed(b"ftyp", b"isom\0\0\0\0mp42"),
             boxed(b"moov", &moov),
             boxed(b"uuid", SECRET),
+            boxed(b"prft", b"TIME"),
             boxed(b"mdat", b"frames"),
         ]
         .concat();
         let out = strip(b.clone()).unwrap();
         assert_eq!(out.len(), b.len());
         assert!(!holds(&out, SECRET));
-        assert!(holds(&out, b"tkhdt") && holds(&out, b"mvhdm"));
+        assert!(!holds(&out, b"TIME"));
+        for kept in [
+            boxed(b"mvhd", &times(0, &[0; 4], b"movie")),
+            boxed(b"tkhd", &times(0, &[0; 4], b"track")),
+            boxed(b"mdhd", &times(1, &[0; 8], b"scale")),
+            boxed(b"minf", b"tables"),
+        ] {
+            assert!(holds(&out, &kept), "{kept:?}");
+        }
         assert!(out.ends_with(&boxed(b"mdat", b"frames")));
+        assert_eq!(super::strip(b.clone(), "video/mp4").unwrap(), out);
         // A box that claims more than there is.
         assert_eq!(strip(b[..b.len() - 3].to_vec()), Err(Unclean));
+        // Headers that can't be read: cut short, of a later version, or
+        // compressed.
+        for bad in [
+            boxed(b"mvhd", b""),
+            boxed(b"mvhd", b"\0\0\0\0TIME"),
+            boxed(b"mvhd", &times(2, b"TIMETIME", b"")),
+            boxed(b"cmov", SECRET),
+        ] {
+            // Another box follows: a short one's times aren't taken there.
+            let moov = boxed(b"moov", &[bad, boxed(b"free", &[1; 16])].concat());
+            assert_eq!(strip(moov), Err(Unclean));
+        }
     }
 
     #[test]
@@ -627,9 +715,43 @@ mod tests {
             f
         });
         assert_eq!(strip(nested), Err(Unclean));
+        for raw in [
+            &b"IIRO\x08\0"[..],
+            b"IIRS\x08\0",
+            b"MMOR\0\0",
+            b"IIU\0\x18\0",
+            b"FUJIFILMCCD-RAW 0201",
+            b"FOVb\0\0",
+            b"\0MRM\0\0",
+            b"II\x1a\0\0\0HEAPCCDR\x02\0",
+        ] {
+            assert_eq!(strip(raw.to_vec()), Err(Unclean), "{raw:?}");
+        }
+        assert_eq!(strip(boxed(b"ftyp", b"crx \0\0\0\x01")), Err(Unclean));
         for other in [&b"BEGIN:VCARD"[..], b"%PDF-1.7", b"", b"\xff"] {
             assert_eq!(strip(other.to_vec()).unwrap(), other);
         }
+    }
+
+    #[test]
+    fn a_picture_or_video_of_another_kind_is_refused_by_its_type() {
+        for (mime, b) in [
+            ("image/bmp", &b"BM\x3a\0\0\0"[..]),
+            ("image/svg+xml", b"<svg/>"),
+            ("image/x-unknown", b""),
+            ("video/mpeg", b"\0\0\x01\xba"),
+            ("video/x-ms-wmv", b"\x30\x26\xb2\x75"),
+            // Boxes, but a picture.
+            ("image/x-canon-cr3", b"\0\0\0\x08free"),
+        ] {
+            assert_eq!(super::strip(b.to_vec(), mime), Err(Unclean), "{mime}");
+        }
+        // Neither a picture nor a video, and a picture under a wrong type.
+        for mime in ["text/vcard", "audio/ogg", "application/pdf", ""] {
+            assert_eq!(super::strip(b"data".to_vec(), mime).unwrap(), b"data");
+        }
+        let clean = strip(a_jpeg(6)).unwrap();
+        assert_eq!(super::strip(a_jpeg(6), "image/png").unwrap(), clean);
     }
 
     /// Damaged files end in an answer, never in a panic.
@@ -642,7 +764,14 @@ mod tests {
             b"GIF89a\x01\0\x01\0\x80\0\0AAABBB\x21\xfe\x02ab\0\x3b".to_vec(),
             [
                 boxed(b"ftyp", b"isom"),
-                boxed(b"moov", &boxed(b"udta", SECRET)),
+                boxed(
+                    b"moov",
+                    &[
+                        boxed(b"mvhd", &times(0, b"TIME", b"")),
+                        boxed(b"udta", SECRET),
+                    ]
+                    .concat(),
+                ),
             ]
             .concat(),
         ];

@@ -182,10 +182,10 @@ client (`apps/omatel-agent/src/mms.rs`):
 - **Metadata.** Pictures and videos go without it, so a photo doesn't say
   where it was taken (`apps/omatel-agent/src/metadata.rs`). The image data
   isn't encoded again, and how the picture is turned is kept. JPEG, PNG,
-  WebP, GIF, MP4, MOV and 3GP are cleaned; HEIF, AVIF, JPEG XL, TIFF,
-  camera raw files, WebM, Matroska and AVI, and files too damaged to
-  read, are refused. The
-  owner's own file is never changed.
+  WebP, GIF, MP4, MOV and 3GP are cleaned, the times a video was made
+  included. Every other picture or video is refused (HEIF, AVIF, JPEG XL,
+  TIFF, camera raw files, BMP, WebM, Matroska, AVI), and so are files too
+  damaged to read. The owner's own file is never changed.
 - **mmsd-tng not running.** The message is kept as failed with the reason
   ("The MMS service (mmsd-tng) isn't running"); Retry sends it once
   mmsd-tng runs. The With Attachments calls also answer

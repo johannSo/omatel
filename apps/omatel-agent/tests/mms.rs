@@ -22,6 +22,12 @@ const OTHER: &str = "+12025550102";
 const STRANGER: &str = "+12025550150";
 const ME: &str = "+12025550199";
 
+/// The smallest pictures with nothing to take out: they are sent as they are.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\
+    \0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0\x3a\x7e\x9b\x55\
+    \0\0\0\0IEND\xae\x42\x60\x82";
+const JPEG: &[u8] = b"\xff\xd8\xff\xda\0\x02data\xff\xd9";
+
 struct Rig {
     _system: PrivateBus,
     session: PrivateBus,
@@ -320,7 +326,7 @@ async fn mms_waiting_in_mmsd_is_imported_when_it_starts_and_cleaned_up() {
 async fn group_send_goes_as_mms_and_follows_mmsd() {
     let r = rig().await;
     let mmsd = r.mmsd_running().await;
-    let pic = r.file("cat.png", b"PNGBYTES");
+    let pic = r.file("cat.png", PNG);
     let (conv, id) = r
         .messages
         .send_with_attachments(&[OTHER, FRIEND], "Hello all", &[(&pic, "image/png")])
@@ -340,7 +346,7 @@ async fn group_send_goes_as_mms_and_follows_mmsd() {
                 "text/plain".into(),
                 b"Hello all".to_vec()
             ),
-            ("cat.png".into(), "image/png".into(), b"PNGBYTES".to_vec()),
+            ("cat.png".into(), "image/png".into(), PNG.to_vec()),
         ]
     );
     let c = r.store().conversation(conv).unwrap().unwrap();
@@ -349,7 +355,7 @@ async fn group_send_goes_as_mms_and_follows_mmsd() {
     assert_eq!(m.transport, "mms");
     assert_eq!(m.body, "Hello all");
     let parts = r.messages.list_parts(id).await.unwrap();
-    assert_eq!(std::fs::read(&parts[0].path).unwrap(), b"PNGBYTES");
+    assert_eq!(std::fs::read(&parts[0].path).unwrap(), PNG);
 
     // mmsd-tng's "sent", then the delivery report.
     eventually(|| async { r.store().message(id).unwrap().unwrap().state == MessageState::Sent })
@@ -393,7 +399,7 @@ async fn group_send_goes_as_mms_and_follows_mmsd() {
 async fn a_picture_sent_again_after_deleting_it_keeps_its_file() {
     let r = rig().await;
     let _mmsd = r.mmsd_running().await;
-    let pic = r.file("cat.png", b"PNGBYTES");
+    let pic = r.file("cat.png", PNG);
     let mut ids = Vec::new();
     let mut files = Vec::new();
     for _ in 0..2 {
@@ -552,7 +558,7 @@ async fn text_to_one_person_stays_sms() {
 async fn without_mmsd_an_mms_fails_clearly_and_retry_sends_it() {
     let r = rig().await;
     r.write_settings("delivery_reports = false\n");
-    let pic = r.file("a.jpg", b"JPEG");
+    let pic = r.file("a.jpg", JPEG);
     let mut changed = r.messages.receive_messages_changed().await.unwrap();
     let err = r
         .messages
@@ -595,7 +601,7 @@ async fn without_an_mms_service_mms_is_refused_and_nothing_stored() {
     eventually(|| async { r.messages.ready().await.unwrap_or(false) }).await;
     assert!(!r.messages.mms_available().await.unwrap());
     assert!(!r.messages.mms_ready().await.unwrap());
-    let pic = r.file("a.jpg", b"JPEG");
+    let pic = r.file("a.jpg", JPEG);
     let err = r
         .messages
         .send_with_attachments(&[FRIEND], "", &[(&pic, "image/jpeg")])
@@ -697,12 +703,19 @@ async fn a_picture_is_sent_without_its_metadata() {
     // The owner's own file is left alone.
     assert_eq!(std::fs::read(&pic).unwrap(), gif);
 
-    let raw = r.file("photo.dng", b"II*\0raw");
-    let err = r
-        .messages
-        .send_with_attachments(&[FRIEND], "", &[(&raw, "image/x-adobe-dng")])
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(err.contains("AttachmentRefused"), "{err}");
+    for (name, bytes, mime) in [
+        ("photo.dng", &b"II*\0raw"[..], "image/x-adobe-dng"),
+        // Known by its type alone, however that is written.
+        ("photo.bmp", b"BM", "Image/BMP; x=y"),
+    ] {
+        let file = r.file(name, bytes);
+        let err = r
+            .messages
+            .send_with_attachments(&[FRIEND], "", &[(&file, mime)])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("AttachmentRefused"), "{err}");
+    }
+    assert_eq!(mmsd.sent().len(), 1);
 }

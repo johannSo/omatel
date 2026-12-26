@@ -1055,13 +1055,13 @@ fn copy_in(
         left = left
             .checked_sub(bytes.len() as u64)
             .ok_or_else(|| SendError::Refused("Too big for MMS".into()))?;
-        let bytes = metadata::strip(bytes).map_err(|_| {
+        let mime = base_mime(mime);
+        let bytes = metadata::strip(bytes, &mime).map_err(|_| {
             SendError::Refused(format!(
                 "{} may say where it was taken, and that can't be removed. Send it as a JPEG or MP4",
                 file_name(path)
             ))
         })?;
-        let mime = base_mime(mime);
         let name = unique_name(&own_name(file_name(path), &mime), &mut used);
         let part = folder.write(&name, mime, &bytes).map_err(|e| {
             tracing::warn!(error = %e, "attachment not copied");
